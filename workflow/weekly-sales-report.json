@@ -1,0 +1,374 @@
+{
+  "id": "WeeklySalesRpt01",
+  "name": "Weekly Sales Report (KPIs, insights & alerts)",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "30897e66-57de-4a87-afb4-0a3ec56ba24c",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 7
+            }
+          ]
+        }
+      },
+      "id": "a5241146-5d21-4be1-b255-f3176760fa7a",
+      "name": "Every Monday 7:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "fileSelector": "/data/orders.csv",
+        "options": {}
+      },
+      "id": "74d8f1eb-62b2-4180-ac7d-6f3ac2e80797",
+      "name": "Read orders CSV",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        240,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "csv",
+        "options": {}
+      },
+      "id": "7be23543-f332-447c-b8e5-fbf23b7b18f0",
+      "name": "Parse orders",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        460,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "fileSelector": "/data/inventory.csv",
+        "options": {}
+      },
+      "id": "b2d04434-2c5e-47bc-9ae9-f749eb5a64e7",
+      "name": "Read inventory CSV",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        680,
+        100
+      ],
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "operation": "csv",
+        "options": {}
+      },
+      "id": "d28a2946-0662-427f-953b-14989605c6de",
+      "name": "Parse inventory",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        900,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Code node: \"Calculate weekly KPIs\"\n// Input: inventory rows (from \"Parse inventory\").\n// Orders come from the \"Parse orders\" node.\n// Output: one item with this week's KPIs, comparisons, stock alerts and an alert flag.\n\nconst orders = $('Parse orders').all().map(i => i.json);\nconst inventory = $input.all().map(i => i.json);\n\nconst num = v => Number(v) || 0;\nconst day = s => new Date(String(s).slice(0, 10) + 'T00:00:00Z');\nconst iso = d => d.toISOString().slice(0, 10);\nconst addDays = (d, n) => new Date(d.getTime() + n * 86400000);\n\n// Report on the last complete Monday-Sunday week in the data.\n// In production, swap maxDate for the run date.\nconst maxDate = orders.reduce((m, o) => (day(o.order_date) > m ? day(o.order_date) : m), new Date(0));\nconst dow = (maxDate.getUTCDay() + 6) % 7; // Monday = 0\nlet weekEnd = dow === 6 ? maxDate : addDays(maxDate, -(dow + 1));\nconst weekStart = addDays(weekEnd, -6);\n\nfunction window(start, end) {\n  return orders.filter(o => { const d = day(o.order_date); return d >= start && d <= end; });\n}\nfunction totals(rows) {\n  const gross = rows.reduce((s, o) => s + num(o.gross_revenue), 0);\n  const net = rows.reduce((s, o) => s + num(o.net_revenue), 0);\n  const margin = rows.reduce((s, o) => s + num(o.gross_margin), 0);\n  return {\n    orders: rows.length,\n    net_revenue: net,\n    gross_margin: margin,\n    margin_pct: net ? (margin / net) * 100 : 0,\n    discount_pct: gross ? (1 - net / gross) * 100 : 0,\n    aov: rows.length ? net / rows.length : 0,\n    customers: new Set(rows.map(o => o.customer_id)).size,\n  };\n}\nfunction groupBy(rows, key) {\n  const g = {};\n  for (const o of rows) (g[o[key]] = g[o[key]] || []).push(o);\n  return Object.fromEntries(Object.entries(g).map(([k, v]) => [k, totals(v)]));\n}\n\nconst cur = window(weekStart, weekEnd);\nconst prev = window(addDays(weekStart, -7), addDays(weekEnd, -7));\nconst last4 = window(addDays(weekStart, -28), addDays(weekStart, -1));\n\nconst now = totals(cur);\nconst before = totals(prev);\nconst avg4 = totals(last4);\nconst avg4Revenue = avg4.net_revenue / 4;\n\nconst pct = (a, b) => (b ? ((a - b) / b) * 100 : 0);\nconst change = {\n  revenue_vs_prev_pct: pct(now.net_revenue, before.net_revenue),\n  revenue_vs_4wk_avg_pct: pct(now.net_revenue, avg4Revenue),\n  margin_vs_prev_pp: now.margin_pct - before.margin_pct,\n  orders_vs_prev_pct: pct(now.orders, before.orders),\n  aov_vs_prev_pct: pct(now.aov, before.aov),\n};\n\nconst segNow = groupBy(cur, 'segment');\nconst segPrev = groupBy(prev, 'segment');\nconst segments = Object.entries(segNow)\n  .map(([name, t]) => ({\n    name, ...t,\n    revenue_vs_prev_pct: pct(t.net_revenue, segPrev[name]?.net_revenue || 0),\n  }))\n  .sort((a, b) => b.net_revenue - a.net_revenue);\n\nconst channels = Object.entries(groupBy(cur, 'channel'))\n  .map(([name, t]) => ({ name, ...t, share_pct: now.net_revenue ? (t.net_revenue / now.net_revenue) * 100 : 0 }))\n  .sort((a, b) => b.net_revenue - a.net_revenue);\n\n// Stock: latest snapshot only\nconst lastSnap = inventory.reduce((m, r) => (r.snapshot_month > m ? r.snapshot_month : m), '');\nconst snap = inventory.filter(r => r.snapshot_month === lastSnap);\nconst stockoutA = snap\n  .filter(r => r.stock_status === 'Stockout risk' && r.abc_class === 'A')\n  .sort((a, b) => num(a.days_of_cover) - num(b.days_of_cover));\nconst overstock = snap.filter(r => r.stock_status === 'Overstock');\nconst overstockValue = overstock.reduce((s, r) => s + num(r.stock_value), 0);\nconst stockValue = snap.reduce((s, r) => s + num(r.stock_value), 0);\n\n// Alert rules (tunable)\nconst reasons = [];\nif (change.revenue_vs_prev_pct <= -10) reasons.push(`Revenue down ${Math.abs(change.revenue_vs_prev_pct).toFixed(1)}% vs last week`);\nif (change.margin_vs_prev_pp <= -1.5) reasons.push(`Gross margin down ${Math.abs(change.margin_vs_prev_pp).toFixed(1)} pp vs last week`);\nif (stockoutA.length >= 5) reasons.push(`${stockoutA.length} A-class products at stockout risk`);\n\nreturn [{\n  json: {\n    week_start: iso(weekStart),\n    week_end: iso(weekEnd),\n    kpis: now,\n    previous_week: before,\n    change,\n    segments,\n    channels,\n    stock: {\n      snapshot_month: String(lastSnap).slice(0, 7),\n      stock_value: stockValue,\n      overstock_value: overstockValue,\n      overstock_share_pct: stockValue ? (overstockValue / stockValue) * 100 : 0,\n      stockout_risk_a: stockoutA.slice(0, 8).map(r => ({\n        product_id: r.product_id, subcategory: r.subcategory, on_hand_qty: num(r.on_hand_qty),\n        days_of_cover: num(r.days_of_cover),\n      })),\n      stockout_risk_a_count: stockoutA.length,\n    },\n    needs_attention: reasons.length > 0,\n    alert_reasons: reasons,\n  },\n}];\n"
+      },
+      "id": "1ccfff11-cf17-4819-a4a5-a3724b42aece",
+      "name": "Calculate weekly KPIs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Code node: \"Write insights & build email\"\n// Turns the KPI object into plain-English insights, an HTML email and a short Slack message.\n\nconst r = $input.first().json;\nconst k = r.kpis, c = r.change, s = r.stock;\n\nconst brl = v => 'R$ ' + Math.round(v).toLocaleString('pt-BR');\nconst sign = v => (v >= 0 ? '+' : '') + v.toFixed(1);\nconst arrow = v => (v >= 0 ? '▲' : '▼');\nconst color = (v, goodUp = true) => ((v >= 0) === goodUp ? '#15803D' : '#B91C1C');\n\n// ---- Insights (rule-based, so every sentence is traceable to a number) ----\nconst insights = [];\ninsights.push(\n  `Net revenue was ${brl(k.net_revenue)}, ${sign(c.revenue_vs_prev_pct)}% vs last week and ` +\n  `${sign(c.revenue_vs_4wk_avg_pct)}% vs the 4-week average.`\n);\ninsights.push(\n  `Gross margin ${c.margin_vs_prev_pp >= 0 ? 'improved' : 'fell'} to ${k.margin_pct.toFixed(1)}% ` +\n  `(${sign(c.margin_vs_prev_pp)} pp), with an average discount of ${k.discount_pct.toFixed(1)}%.`\n);\n// Rank segments by absolute R$ change, so a tiny segment with a big % swing does not dominate\nconst prevRev = x => x.revenue_vs_prev_pct > -100 ? x.net_revenue / (1 + x.revenue_vs_prev_pct / 100) : 0;\nconst movers = r.segments\n  .map(x => ({ ...x, delta: x.net_revenue - prevRev(x) }))\n  .sort((a, b) => a.delta - b.delta);\nif (movers.length > 1) {\n  const worst = movers[0], best = movers[movers.length - 1];\n  insights.push(\n    `${best.name} drove the biggest gain (${best.delta >= 0 ? '+' : '-'}${brl(Math.abs(best.delta))}, ${sign(best.revenue_vs_prev_pct)}%); ` +\n    `${worst.name} had the biggest drop (${worst.delta >= 0 ? '+' : '-'}${brl(Math.abs(worst.delta))}, ${sign(worst.revenue_vs_prev_pct)}%).`\n  );\n}\nconst lowMargin = [...r.segments].sort((a, b) => a.margin_pct - b.margin_pct)[0];\nif (lowMargin && lowMargin.discount_pct > k.discount_pct + 2) {\n  insights.push(\n    `${lowMargin.name} has the lowest margin (${lowMargin.margin_pct.toFixed(1)}%) and the deepest discounts ` +\n    `(${lowMargin.discount_pct.toFixed(1)}%). Worth reviewing its discount policy.`\n  );\n}\nif (s.stockout_risk_a_count > 0) {\n  insights.push(`${s.stockout_risk_a_count} A-class product${s.stockout_risk_a_count > 1 ? 's are' : ' is'} at stockout risk. Reorder list below.`);\n}\ninsights.push(`${s.overstock_share_pct.toFixed(0)}% of stock value (${brl(s.overstock_value)}) is overstock.`);\n\n// ---- HTML email ----\nconst card = (label, value, delta, goodUp = true, unit = '%') => `\n  <td style=\"padding:6px;width:25%\">\n    <div style=\"background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:14px;text-align:center\">\n      <div style=\"font-size:12px;color:#64748B;text-transform:uppercase;letter-spacing:.04em\">${label}</div>\n      <div style=\"font-size:22px;font-weight:700;color:#0F172A;margin:6px 0\">${value}</div>\n      <div style=\"font-size:12px;color:${color(delta, goodUp)}\">${arrow(delta)} ${sign(delta)}${unit} vs last week</div>\n    </div>\n  </td>`;\n\nconst segRows = r.segments.map(x => `\n  <tr>\n    <td style=\"padding:6px 8px;border-bottom:1px solid #F1F5F9\">${x.name}</td>\n    <td style=\"padding:6px 8px;border-bottom:1px solid #F1F5F9;text-align:right\">${brl(x.net_revenue)}</td>\n    <td style=\"padding:6px 8px;border-bottom:1px solid #F1F5F9;text-align:right;color:${color(x.revenue_vs_prev_pct)}\">${sign(x.revenue_vs_prev_pct)}%</td>\n    <td style=\"padding:6px 8px;border-bottom:1px solid #F1F5F9;text-align:right\">${x.margin_pct.toFixed(1)}%</td>\n    <td style=\"padding:6px 8px;border-bottom:1px solid #F1F5F9;text-align:right\">${x.discount_pct.toFixed(1)}%</td>\n  </tr>`).join('');\n\nconst stockRows = s.stockout_risk_a.map(x => `\n  <tr>\n    <td style=\"padding:6px 8px;border-bottom:1px solid #F1F5F9\">${x.product_id}</td>\n    <td style=\"padding:6px 8px;border-bottom:1px solid #F1F5F9\">${x.subcategory}</td>\n    <td style=\"padding:6px 8px;border-bottom:1px solid #F1F5F9;text-align:right\">${x.on_hand_qty}</td>\n    <td style=\"padding:6px 8px;border-bottom:1px solid #F1F5F9;text-align:right;color:#B91C1C\">${x.days_of_cover.toFixed(0)} days</td>\n  </tr>`).join('');\n\nconst alertBox = r.needs_attention ? `\n  <div style=\"background:#FEF2F2;border:1px solid #FECACA;color:#991B1B;border-radius:10px;padding:12px 14px;margin:0 6px 14px\">\n    <strong>Needs attention:</strong> ${r.alert_reasons.join(' · ')}\n  </div>` : '';\n\nconst th = 'padding:6px 8px;text-align:left;font-size:12px;color:#64748B;border-bottom:1px solid #E2E8F0';\nconst html = `<!DOCTYPE html><html><body style=\"margin:0;background:#EEF2F7;font-family:Arial,Helvetica,sans-serif;color:#0F172A\">\n<div style=\"max-width:760px;margin:0 auto;padding:24px\">\n  <div style=\"padding:0 6px 14px\">\n    <div style=\"font-size:24px;font-weight:700;color:#0F172A\">Weekly Sales Report</div>\n    <div style=\"font-size:14px;color:#64748B\">${r.week_start} to ${r.week_end} · generated automatically by n8n · synthetic data</div>\n  </div>\n  ${alertBox}\n  <table style=\"width:100%;border-collapse:collapse\"><tr>\n    ${card('Net revenue', brl(k.net_revenue), c.revenue_vs_prev_pct)}\n    ${card('Gross margin', k.margin_pct.toFixed(1) + '%', c.margin_vs_prev_pp, true, ' pp')}\n    ${card('Orders', k.orders.toLocaleString('pt-BR'), c.orders_vs_prev_pct)}\n    ${card('Avg. order', brl(k.aov), c.aov_vs_prev_pct)}\n  </tr></table>\n  <div style=\"background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:16px 18px;margin:12px 6px\">\n    <div style=\"font-weight:700;margin-bottom:8px\">What happened this week</div>\n    <ul style=\"margin:0;padding-left:18px;line-height:1.6;font-size:14px\">${insights.map(i => `<li>${i}</li>`).join('')}</ul>\n  </div>\n  <div style=\"background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:16px 18px;margin:12px 6px\">\n    <div style=\"font-weight:700;margin-bottom:8px\">By customer segment</div>\n    <table style=\"width:100%;border-collapse:collapse;font-size:14px\">\n      <tr><th style=\"${th}\">Segment</th><th style=\"${th};text-align:right\">Revenue</th><th style=\"${th};text-align:right\">vs last week</th><th style=\"${th};text-align:right\">Margin</th><th style=\"${th};text-align:right\">Discount</th></tr>\n      ${segRows}\n    </table>\n  </div>\n  <div style=\"background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:16px 18px;margin:12px 6px\">\n    <div style=\"font-weight:700;margin-bottom:8px\">Reorder now: A-class products at stockout risk (${s.snapshot_month} snapshot)</div>\n    <table style=\"width:100%;border-collapse:collapse;font-size:14px\">\n      <tr><th style=\"${th}\">Product</th><th style=\"${th}\">Subcategory</th><th style=\"${th};text-align:right\">On hand</th><th style=\"${th};text-align:right\">Cover</th></tr>\n      ${stockRows || '<tr><td colspan=\"4\" style=\"padding:8px\">No A-class products at risk.</td></tr>'}\n    </table>\n  </div>\n</div></body></html>`;\n\nconst slack =\n  `:bar_chart: *Weekly sales ${r.week_start} to ${r.week_end}*\\n` +\n  `Revenue ${brl(k.net_revenue)} (${sign(c.revenue_vs_prev_pct)}%) · Margin ${k.margin_pct.toFixed(1)}% (${sign(c.margin_vs_prev_pp)} pp)\\n` +\n  (r.needs_attention ? `:warning: ${r.alert_reasons.join(' · ')}` : ':white_check_mark: No alerts this week');\n\nreturn [{\n  json: {\n    ...r,\n    insights,\n    subject: `Weekly sales ${r.week_start}: ${brl(k.net_revenue)} (${sign(c.revenue_vs_prev_pct)}%)`,\n    html,\n    slack_text: slack,\n  },\n}];\n"
+      },
+      "id": "4a758576-932f-4e02-875b-33206599ff1d",
+      "name": "Write insights & build email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "daf1a932-2ae0-429b-a9e4-0f15b5e908d5",
+              "leftValue": "={{ $json.needs_attention }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1c3698be-14e6-4fc1-9905-78668c5bbe70",
+      "name": "Needs attention?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1580,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "#sales",
+          "mode": "name"
+        },
+        "text": "={{ $json.slack_text }}",
+        "otherOptions": {}
+      },
+      "id": "ce87b8e5-56c4-43ab-b824-abc07ca992fa",
+      "name": "Slack alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1820,
+        -100
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "fromEmail": "reports@example.com",
+        "toEmail": "sales-managers@example.com",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "html",
+        "html": "={{ $json.html }}",
+        "options": {}
+      },
+      "id": "50aa7c28-2a3b-4e81-9e55-19f0a37282b4",
+      "name": "Email report to managers",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1580,
+        100
+      ],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "operation": "toText",
+        "sourceProperty": "html",
+        "options": {
+          "fileName": "=weekly-report-{{ $json.week_start }}.html"
+        }
+      },
+      "id": "16f32644-65d0-4219-9895-246098ec233d",
+      "name": "Convert to HTML file",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        1580,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "=/output/weekly-report-{{ $('Write insights & build email').item.json.week_start }}.html",
+        "options": {}
+      },
+      "id": "b2b23125-f48b-4b5e-bde1-3bcbce1c534d",
+      "name": "Save report to /output",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        1820,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Weekly Sales Report automation\nEvery Monday: reads orders + inventory, calculates KPIs vs last week and the 4-week average, writes plain-English insights, flags problems, and sends an HTML report.\n\n**Demo setup:** data is synthetic; email and Slack nodes are disabled until you add SMTP / Slack credentials. The report is also saved to `/output`.",
+        "height": 190,
+        "width": 560,
+        "color": 7
+      },
+      "id": "19155b3d-a180-41df-a512-7aff9d1e53f1",
+      "name": "Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -300
+      ]
+    }
+  ],
+  "connections": {
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Read orders CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every Monday 7:00": {
+      "main": [
+        [
+          {
+            "node": "Read orders CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read orders CSV": {
+      "main": [
+        [
+          {
+            "node": "Parse orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse orders": {
+      "main": [
+        [
+          {
+            "node": "Read inventory CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read inventory CSV": {
+      "main": [
+        [
+          {
+            "node": "Parse inventory",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse inventory": {
+      "main": [
+        [
+          {
+            "node": "Calculate weekly KPIs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate weekly KPIs": {
+      "main": [
+        [
+          {
+            "node": "Write insights & build email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write insights & build email": {
+      "main": [
+        [
+          {
+            "node": "Needs attention?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email report to managers",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Convert to HTML file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs attention?": {
+      "main": [
+        [
+          {
+            "node": "Slack alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Convert to HTML file": {
+      "main": [
+        [
+          {
+            "node": "Save report to /output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Sao_Paulo"
+  },
+  "pinData": {},
+  "active": false
+}
